@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/BreakOnCrash/gee/extractor"
+	"github.com/ac0d3r/go-embed-extractor/extractor"
 )
 
 func main() {
