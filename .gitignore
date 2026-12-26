@@ -26,3 +26,4 @@ go.work.sum
 
 tests/embedemo_*
 .DS_Store
+.vscode/
