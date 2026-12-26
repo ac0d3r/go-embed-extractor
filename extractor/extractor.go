@@ -16,6 +16,17 @@ type EmbedFile struct {
 	Hash []byte `json:"hash,omitempty"`
 }
 
+// minExtractLimit is the lowest cap on the total size of extracted data.
+const minExtractLimit = 1 << 30 // 1 GiB
+
+// extractLimit caps the total size of names and contents extracted from a file
+// of the given size. Entries may legitimately share data, so the total can
+// exceed the file size, but a crafted file could otherwise point many entries
+// at the same region and exhaust memory or disk.
+func extractLimit(fileSize uint64) uint64 {
+	return max(minExtractLimit, 4*fileSize)
+}
+
 func Extract(fpath string, vaddr uint64) (ret []EmbedFile, err error) {
 	parser, err := NewParser(fpath)
 	if err != nil {
@@ -28,6 +39,19 @@ func Extract(fpath string, vaddr uint64) (ret []EmbedFile, err error) {
 		return nil, err
 	}
 	defer fr.Close()
+
+	return extract(parser, fr, vaddr, extractLimit(fr.size))
+}
+
+func extract(parser FileParser, fr *FileReader, vaddr, limit uint64) (ret []EmbedFile, err error) {
+	remaining := limit
+	readData := func(size, off uint64) ([]byte, error) {
+		if size > remaining {
+			return nil, fmt.Errorf("embedded data exceeds the limit of %d bytes", limit)
+		}
+		remaining -= size
+		return fr.ReadBytes(size, off)
+	}
 
 	// parse embed header
 	embedHeaderOff, err := parser.ConvRelativeOffset(vaddr)
@@ -58,7 +82,7 @@ func Extract(fpath string, vaddr uint64) (ret []EmbedFile, err error) {
 		if err != nil {
 			return nil, err
 		}
-		fname, err := fr.ReadBytes(name[1], offset)
+		fname, err := readData(name[1], offset)
 		if err != nil {
 			return nil, err
 		}
@@ -75,7 +99,7 @@ func Extract(fpath string, vaddr uint64) (ret []EmbedFile, err error) {
 			if err != nil {
 				return nil, err
 			}
-			fcontent, err = fr.ReadBytes(content[1], offset)
+			fcontent, err = readData(content[1], offset)
 			if err != nil {
 				return nil, err
 			}
@@ -160,7 +184,8 @@ func (fr *FileReader) ReadBytes(size, off uint64) ([]byte, error) {
 }
 
 // Save writes files below output. File names come from the (untrusted) target
-// file, so nothing is written if any of them would escape output.
+// file, so nothing is written if any of them would escape output. Symbolic links
+// already present in output are not followed outside of it.
 func Save(files []EmbedFile, output string) error {
 	for _, ef := range files {
 		if !filepath.IsLocal(filepath.FromSlash(ef.Name)) {
@@ -172,21 +197,27 @@ func Save(files []EmbedFile, output string) error {
 		return err
 	}
 
+	root, err := os.OpenRoot(output)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
 	for _, ef := range files {
-		fullPath := filepath.Join(output, filepath.FromSlash(ef.Name))
+		name := filepath.Clean(filepath.FromSlash(ef.Name))
 
 		if strings.HasSuffix(ef.Name, "/") {
-			if err := os.MkdirAll(fullPath, 0755); err != nil {
+			if err := root.MkdirAll(name, 0755); err != nil {
 				return err
 			}
 			continue
 		}
 
-		if err := os.MkdirAll(filepath.Dir(fullPath), 0755); err != nil {
+		if err := root.MkdirAll(filepath.Dir(name), 0755); err != nil {
 			return err
 		}
-		if err := os.WriteFile(fullPath, ef.Data, 0644); err != nil {
-			return fmt.Errorf("failed to write file %s: %w", fullPath, err)
+		if err := root.WriteFile(name, ef.Data, 0644); err != nil {
+			return fmt.Errorf("failed to write file %s: %w", filepath.Join(output, name), err)
 		}
 	}
 

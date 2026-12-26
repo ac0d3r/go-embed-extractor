@@ -3,6 +3,7 @@ package extractor
 import (
 	"bytes"
 	"debug/macho"
+	"encoding/binary"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -132,6 +133,76 @@ func TestSaveRejectsUnsafeNames(t *testing.T) {
 		if _, err := os.Stat(out); !os.IsNotExist(err) {
 			t.Errorf("Save wrote output despite unsafe name %q", name)
 		}
+	}
+}
+
+func TestSaveDoesNotFollowEscapingSymlinks(t *testing.T) {
+	outside := t.TempDir()
+	victim := filepath.Join(outside, "config")
+	if err := os.WriteFile(victim, []byte("original"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, link := range map[string][2]string{
+		"directory": {outside, "misc"},
+		"file":      {victim, "misc/config"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out := t.TempDir()
+			path := filepath.Join(out, link[1])
+			if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(link[0], path); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			if err := Save([]EmbedFile{{Name: "misc/config", Data: []byte("x")}}, out); err == nil {
+				t.Error("expected an error")
+			}
+			if got, err := os.ReadFile(victim); err != nil || string(got) != "original" {
+				t.Errorf("file outside output was modified: %q, %v", got, err)
+			}
+		})
+	}
+}
+
+// identityParser maps every address to the same file offset.
+type identityParser struct{}
+
+func (identityParser) ConvRelativeOffset(vaddr uint64) (uint64, error) { return vaddr, nil }
+func (identityParser) Close() error                                    { return nil }
+
+func TestExtractLimitsSharedData(t *testing.T) {
+	const entries = 10
+	const dataOff = 24 + entries*48
+
+	// header, then entries whose content all points at the same 100 bytes
+	words := []uint64{24, entries, entries}
+	for range entries {
+		words = append(words, dataOff, 1, dataOff, 100, 0, 0)
+	}
+	var buf bytes.Buffer
+	if err := binary.Write(&buf, binary.LittleEndian, words); err != nil {
+		t.Fatal(err)
+	}
+	buf.Write(bytes.Repeat([]byte("a"), 100))
+
+	path := filepath.Join(t.TempDir(), "data")
+	if err := os.WriteFile(path, buf.Bytes(), 0644); err != nil {
+		t.Fatal(err)
+	}
+	fr, err := NewFileReader(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fr.Close()
+
+	const total = entries * 101
+	if files, err := extract(identityParser{}, fr, 0, total); err != nil || len(files) != entries {
+		t.Errorf("at the limit: got %d files, %v", len(files), err)
+	}
+	if _, err := extract(identityParser{}, fr, 0, total-1); err == nil || !strings.Contains(err.Error(), "limit") {
+		t.Errorf("over the limit: err = %v, want a limit error", err)
 	}
 }
 
