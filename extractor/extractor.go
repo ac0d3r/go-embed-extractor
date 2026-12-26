@@ -4,16 +4,27 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 )
 
 type EmbedFile struct {
 	Name string `json:"name,omitempty"`
 	Data []byte `json:"data,omitempty"`
 	Hash []byte `json:"hash,omitempty"`
+}
+
+// minExtractLimit is the lowest cap on the total size of extracted data.
+const minExtractLimit = 1 << 30 // 1 GiB
+
+// extractLimit caps the total size of names and contents extracted from a file
+// of the given size. Entries may legitimately share data, so the total can
+// exceed the file size, but a crafted file could otherwise point many entries
+// at the same region and exhaust memory or disk.
+func extractLimit(fileSize uint64) uint64 {
+	return max(minExtractLimit, 4*fileSize)
 }
 
 func Extract(fpath string, vaddr uint64) (ret []EmbedFile, err error) {
@@ -28,6 +39,19 @@ func Extract(fpath string, vaddr uint64) (ret []EmbedFile, err error) {
 		return nil, err
 	}
 	defer fr.Close()
+
+	return extract(parser, fr, vaddr, extractLimit(fr.size))
+}
+
+func extract(parser FileParser, fr *FileReader, vaddr, limit uint64) (ret []EmbedFile, err error) {
+	remaining := limit
+	readData := func(size, off uint64) ([]byte, error) {
+		if size > remaining {
+			return nil, fmt.Errorf("embedded data exceeds the limit of %d bytes", limit)
+		}
+		remaining -= size
+		return fr.ReadBytes(size, off)
+	}
 
 	// parse embed header
 	embedHeaderOff, err := parser.ConvRelativeOffset(vaddr)
@@ -58,7 +82,7 @@ func Extract(fpath string, vaddr uint64) (ret []EmbedFile, err error) {
 		if err != nil {
 			return nil, err
 		}
-		fname, err := fr.ReadBytes(int(name[1]), offset)
+		fname, err := readData(name[1], offset)
 		if err != nil {
 			return nil, err
 		}
@@ -75,7 +99,7 @@ func Extract(fpath string, vaddr uint64) (ret []EmbedFile, err error) {
 			if err != nil {
 				return nil, err
 			}
-			fcontent, err = fr.ReadBytes(int(content[1]), offset)
+			fcontent, err = readData(content[1], offset)
 			if err != nil {
 				return nil, err
 			}
@@ -96,8 +120,11 @@ func Extract(fpath string, vaddr uint64) (ret []EmbedFile, err error) {
 	return ret, nil
 }
 
+// FileReader reads raw little-endian data from a file, with every access
+// checked against the file size.
 type FileReader struct {
-	f *os.File
+	f    *os.File
+	size uint64
 }
 
 func NewFileReader(fpath string) (*FileReader, error) {
@@ -106,7 +133,13 @@ func NewFileReader(fpath string) (*FileReader, error) {
 		return nil, err
 	}
 
-	return &FileReader{f: file}, nil
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+
+	return &FileReader{f: file, size: uint64(info.Size())}, nil
 }
 
 func (fr *FileReader) Close() error {
@@ -117,85 +150,74 @@ func (fr *FileReader) Close() error {
 	return nil
 }
 
-var bufpool = sync.Pool{
-	New: func() interface{} {
-		buf := make([]byte, 8)
-		return &buf
-	},
-}
-
-func (fr *FileReader) ReadUint64(size int, off uint64) ([]uint64, error) {
-	if fr.f == nil {
-		return nil, os.ErrClosed
-	}
-
-	ret := make([]uint64, 0)
-	for i := 0; i < size; i++ {
-		bufptr := bufpool.Get().(*[]byte)
-		buf := *bufptr
-		defer bufpool.Put(bufptr)
-
-		n, err := fr.f.ReadAt(buf, int64(off))
-		if err != nil {
-			return nil, err
-		}
-
-		if n != 8 {
-			return nil, errors.New("read size mismatch")
-		}
-
-		off += 8
-		ret = append(ret, binary.LittleEndian.Uint64(buf))
-	}
-
-	if len(ret) != size {
-		return nil, errors.New("read size mismatch")
-	}
-
-	return ret, nil
-}
-
-func (fr *FileReader) ReadBytes(size int, off uint64) ([]byte, error) {
-	if fr.f == nil {
-		return nil, os.ErrClosed
-	}
-
-	ret := make([]byte, size)
-	n, err := fr.f.ReadAt(ret, int64(off))
+// ReadUint64 reads count consecutive uint64 values starting at off.
+func (fr *FileReader) ReadUint64(count int, off uint64) ([]uint64, error) {
+	buf, err := fr.ReadBytes(uint64(count)*8, off)
 	if err != nil {
 		return nil, err
 	}
 
-	if n != size {
-		return nil, errors.New("read size mismatch")
+	ret := make([]uint64, count)
+	for i := range ret {
+		ret[i] = binary.LittleEndian.Uint64(buf[i*8:])
 	}
 
 	return ret, nil
 }
 
+// ReadBytes reads size bytes starting at off. The size usually comes from the
+// (untrusted) target file, so it is validated before allocating.
+func (fr *FileReader) ReadBytes(size, off uint64) ([]byte, error) {
+	if fr.f == nil {
+		return nil, os.ErrClosed
+	}
+	if size > fr.size || off > fr.size-size {
+		return nil, fmt.Errorf("read of %d bytes at offset %#x exceeds file size %d", size, off, fr.size)
+	}
+
+	ret := make([]byte, size)
+	if _, err := io.ReadFull(io.NewSectionReader(fr.f, int64(off), int64(size)), ret); err != nil {
+		return nil, err
+	}
+
+	return ret, nil
+}
+
+// Save writes files below output. File names come from the (untrusted) target
+// file, so nothing is written if any of them would escape output. Symbolic links
+// already present in output are not followed outside of it.
 func Save(files []EmbedFile, output string) error {
+	for _, ef := range files {
+		if !filepath.IsLocal(filepath.FromSlash(ef.Name)) {
+			return fmt.Errorf("unsafe embedded file name %q", ef.Name)
+		}
+	}
+
 	if err := os.MkdirAll(output, 0755); err != nil {
 		return err
 	}
 
+	root, err := os.OpenRoot(output)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
 	for _, ef := range files {
-		fullPath := filepath.Join(output, ef.Name)
+		name := filepath.Clean(filepath.FromSlash(ef.Name))
 
 		if strings.HasSuffix(ef.Name, "/") {
-			if err := os.MkdirAll(fullPath, 0755); err != nil {
+			if err := root.MkdirAll(name, 0755); err != nil {
 				return err
 			}
+			continue
 		}
 
-		parentDir := filepath.Dir(fullPath)
-		if err := os.MkdirAll(parentDir, 0755); err != nil {
+		if err := root.MkdirAll(filepath.Dir(name), 0755); err != nil {
 			return err
 		}
-
-		if ef.Data != nil {
-			if err := os.WriteFile(fullPath, ef.Data, 0644); err != nil {
-				return fmt.Errorf("failed to write file %s: %v", fullPath, err)
-			}
+		if err := root.WriteFile(name, ef.Data, 0644); err != nil {
+			return fmt.Errorf("failed to write file %s: %w", filepath.Join(output, name), err)
 		}
 	}
 

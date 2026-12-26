@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"os"
 	"strconv"
 	"strings"
 
@@ -12,19 +13,19 @@ import (
 
 func main() {
 	fpath := flag.String("target", "", "Target file path")
-	vaddr := flag.String("vaddr", "", "emebd-files virtual address e.g.(0x0010034)")
-	output := flag.String("output", "out", "Save emebd-files path")
+	vaddr := flag.String("vaddr", "", "embed-files virtual address e.g.(0x0010034)")
+	output := flag.String("output", "out", "Save embed-files path")
 
 	flag.Parse()
 
 	if *fpath == "" || *vaddr == "" {
 		flag.Usage()
-		return
+		os.Exit(2)
 	}
 
-	addr, err := strconv.ParseUint(strings.TrimLeft(strings.TrimLeft(*vaddr, "0x"), "0X"), 16, 64)
+	addr, err := strconv.ParseUint(strings.TrimPrefix(strings.ToLower(*vaddr), "0x"), 16, 64)
 	if err != nil {
-		log.Fatal(err)
+		log.Fatalf("invalid -vaddr: %v", err)
 	}
 
 	files, err := extractor.Extract(*fpath, addr)

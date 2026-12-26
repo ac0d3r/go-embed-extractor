@@ -1,7 +1,8 @@
 package extractor
 
 import (
-	"fmt"
+	"errors"
+	"io"
 	"os"
 )
 
@@ -23,7 +24,7 @@ func GetFileType(filePath string) (Filetype, error) {
 
 	// Read the first few bytes to determine the file type
 	header := make([]byte, 4)
-	if _, err := file.Read(header); err != nil {
+	if _, err := io.ReadFull(file, header); err != nil {
 		return "", err
 	}
 
@@ -32,9 +33,15 @@ func GetFileType(filePath string) (Filetype, error) {
 		return FiletypeELF, nil
 	case header[0] == 'M' && header[1] == 'Z':
 		return FiletypePE, nil
-	case header[0] == 0xCF && header[1] == 0xFA && header[2] == 0xED:
+	case header[0] == 0xCF && header[1] == 0xFA && header[2] == 0xED && header[3] == 0xFE:
 		return FiletypeMachO, nil
+	case string(header) == "\xCE\xFA\xED\xFE",
+		string(header) == "\xFE\xED\xFA\xCE",
+		string(header) == "\xFE\xED\xFA\xCF":
+		return "", errors.New("unsupported Mach-O file: only 64-bit little-endian is supported")
+	case string(header) == "\xCA\xFE\xBA\xBE":
+		return "", errors.New("unsupported universal Mach-O file: extract one architecture first (lipo -thin)")
 	}
 
-	return "", fmt.Errorf("unknown file type")
+	return "", errors.New("unknown file type")
 }
