@@ -4,6 +4,7 @@ import (
 	"debug/elf"
 	"debug/macho"
 	"debug/pe"
+	"errors"
 	"fmt"
 )
 
@@ -44,22 +45,17 @@ func NewMachOParser(fpath string) (*MachOParser, error) {
 }
 
 func (m *MachOParser) ConvRelativeOffset(vaddr uint64) (uint64, error) {
-	rodata := m.f.Section("__rodata")
-	if vaddr < rodata.Addr || vaddr > rodata.Addr+rodata.Size {
-		return m.findSection(vaddr)
-	}
-
-	return uint64(rodata.Offset) + vaddr - rodata.Addr, nil
-}
-
-func (m *MachOParser) findSection(vaddr uint64) (uint64, error) {
 	for _, sec := range m.f.Sections {
-		if vaddr >= sec.Addr && vaddr < sec.Addr+sec.Size {
-			return uint64(sec.Offset) + vaddr - sec.Addr, nil
+		// zerofill sections have no data in the file
+		if sec.Offset == 0 {
+			continue
+		}
+		if vaddr >= sec.Addr && vaddr-sec.Addr < sec.Size {
+			return uint64(sec.Offset) + (vaddr - sec.Addr), nil
 		}
 	}
 
-	return 0, fmt.Errorf("vaddr %x not found in any section", vaddr)
+	return 0, fmt.Errorf("vaddr %#x not found in any section", vaddr)
 }
 
 func (m *MachOParser) Close() error {
@@ -79,27 +75,26 @@ func NewELFParser(fpath string) (*ELFParser, error) {
 		return nil, err
 	}
 
+	if f.Class != elf.ELFCLASS64 || f.Data != elf.ELFDATA2LSB {
+		f.Close()
+		return nil, fmt.Errorf("unsupported ELF file (%s, %s): only 64-bit little-endian is supported", f.Class, f.Data)
+	}
+
 	return &ELFParser{f: f}, nil
 }
 
 func (e *ELFParser) ConvRelativeOffset(vaddr uint64) (uint64, error) {
-	rodata := e.f.Section(".rodata")
-	if rodata != nil && vaddr >= rodata.Addr && vaddr <= rodata.Addr+rodata.Size {
-		return rodata.Offset + (vaddr - rodata.Addr), nil
-	}
-
-	return e.findSection(vaddr)
-}
-
-func (e *ELFParser) findSection(vaddr uint64) (uint64, error) {
 	for _, sec := range e.f.Sections {
-		if sec.Type != elf.SHT_NULL &&
-			vaddr >= sec.Addr &&
-			vaddr < sec.Addr+sec.Size {
+		// skip sections that are not mapped or have no data in the file
+		if sec.Flags&elf.SHF_ALLOC == 0 || sec.Type == elf.SHT_NOBITS {
+			continue
+		}
+		if vaddr >= sec.Addr && vaddr-sec.Addr < sec.Size {
 			return sec.Offset + (vaddr - sec.Addr), nil
 		}
 	}
-	return 0, fmt.Errorf("vaddr %x not found in any section", vaddr)
+
+	return 0, fmt.Errorf("vaddr %#x not found in any section", vaddr)
 }
 
 func (e *ELFParser) Close() error {
@@ -120,36 +115,27 @@ func NewPEParser(fpath string) (*PEParser, error) {
 		return nil, err
 	}
 
-	var imageBase uint64
-	switch hdr := f.OptionalHeader.(type) {
-	case *pe.OptionalHeader32:
-		imageBase = uint64(hdr.ImageBase)
-	case *pe.OptionalHeader64:
-		imageBase = uint64(hdr.ImageBase)
+	hdr, ok := f.OptionalHeader.(*pe.OptionalHeader64)
+	if !ok {
+		f.Close()
+		return nil, errors.New("unsupported PE file: only 64-bit is supported")
 	}
 
-	return &PEParser{f: f, imageBase: imageBase}, nil
+	return &PEParser{f: f, imageBase: hdr.ImageBase}, nil
 }
 
 func (p *PEParser) ConvRelativeOffset(vaddr uint64) (uint64, error) {
-	rva := vaddr - p.imageBase
-
-	rdata := p.f.Section(".rdata")
-	if rdata != nil && rva >= uint64(rdata.VirtualAddress) && vaddr <= uint64(rdata.VirtualAddress+rdata.Size) {
-		return uint64(rdata.Offset) + (rva - uint64(rdata.VirtualAddress)), nil
-	}
-
-	return p.findSection(rva)
-}
-
-func (p *PEParser) findSection(rva uint64) (uint64, error) {
-	for _, sec := range p.f.Sections {
-		if rva >= uint64(sec.VirtualAddress) &&
-			rva < uint64(sec.VirtualAddress+sec.Size) {
-			return uint64(sec.Offset) + (rva - uint64(sec.VirtualAddress)), nil
+	if vaddr >= p.imageBase {
+		rva := vaddr - p.imageBase
+		for _, sec := range p.f.Sections {
+			start := uint64(sec.VirtualAddress)
+			if rva >= start && rva-start < uint64(sec.Size) {
+				return uint64(sec.Offset) + (rva - start), nil
+			}
 		}
 	}
-	return 0, fmt.Errorf("vaddr %x not found in any section", rva)
+
+	return 0, fmt.Errorf("vaddr %#x not found in any section", vaddr)
 }
 
 func (p *PEParser) Close() error {
