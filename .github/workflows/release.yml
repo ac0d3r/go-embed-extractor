@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go test ./...
+      - name: Build archives
+        run: |
+          name=go-embed-extractor
+          mkdir -p "$RUNNER_TEMP/dist"
+          for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            os=${platform%/*}
+            arch=${platform#*/}
+            dir="$RUNNER_TEMP/build/${os}_${arch}"
+            archive="$RUNNER_TEMP/dist/${name}_${os}_${arch}"
+            bin=$name
+            if [ "$os" = windows ]; then bin=$name.exe; fi
+            mkdir -p "$dir"
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w" -o "$dir/$bin" .
+            cp LICENSE "$dir/"
+            if [ "$os" = windows ]; then
+              (cd "$dir" && zip -q "$archive.zip" "$bin" LICENSE)
+            else
+              tar -czf "$archive.tar.gz" -C "$dir" "$bin" LICENSE
+            fi
+          done
+          cd "$RUNNER_TEMP/dist"
+          sha256sum *.tar.gz *.zip > checksums.txt
+          cat checksums.txt
+      - name: Create release
+        run: gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/dist/* --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

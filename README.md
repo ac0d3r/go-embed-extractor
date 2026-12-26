@@ -16,6 +16,8 @@ With Go 1.27 or later:
 go install github.com/ac0d3r/go-embed-extractor@latest
 ```
 
+Prebuilt binaries for Linux, macOS and Windows are available on the [releases page](https://github.com/ac0d3r/go-embed-extractor/releases).
+
 ## Usage
 
 List every `embed.FS` in a binary, with its address and number of files:
