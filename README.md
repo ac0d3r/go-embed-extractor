@@ -4,68 +4,64 @@ go-embed-extractor is a lightweight Go tool for extracting files embedded in Go 
 It provides a simple way for developers and reverse engineers to analyze and recover embedded static resources, such as HTML, CSS, images, or other files.
 
 ## Features
-- Extract embedded files from Go binaries.  
+- Find and extract embedded files from Go binaries, including stripped ones.
 - Supports 64-bit little-endian ELF, PE and Mach-O binaries. For universal Mach-O files, extract one architecture first with `lipo -thin`.
 - Option to save extracted files to a specified directory.
 
 ## Installation
 
-Requires Go 1.27 or later.
+With Go 1.27 or later:
 
 ```bash
 go install github.com/ac0d3r/go-embed-extractor@latest
 ```
 
-## Basic Usage
+## Usage
 
-### 1. Find the virtual address of the `embed.FS` structure
+List every `embed.FS` in a binary, with its address and number of files:
 
-There are two ways to find it:
-
-| | Symbol table | Decompilation |
-| --- | --- | --- |
-| Tool | `go tool nm` or radare2 | A decompiler |
-| Stripped binaries (`-ldflags "-s -w"`) | Not supported | Supported |
-
-Try the symbol table first, and fall back to decompilation if it reports no symbols.
-
-#### Symbol table
-
-```bash
-go tool nm ./binary | grep '\.files$'
+```
+$ go-embed-extractor -target ./binary -list
+0x4b72c0  3 files
 ```
 
-Use the address of the symbol ending in `.files` (e.g. `main.embedFiles.files`), not the variable itself (`main.embedFiles`). There is one such symbol per `embed.FS` variable, including those in dependencies; extract each one separately.
+Add `-v` to see the size in bytes and name of every file:
 
-With [radare2](https://github.com/radareorg/radare2), the lookup and extraction can be done in one command ([method](https://x.com/leonjza/status/1960794001449025797) shared by [@leonjza](https://x.com/leonjza)). Replace `embedFiles` with the name of the variable in your binary:
-
-```bash
-go-embed-extractor -target ./binary \
-    -vaddr $(r2 -2qc 'is~embedFiles.files' ./binary | awk '{print $3}')
+```
+$ go-embed-extractor -target ./binary -list -v
+0x4b72c0  3 files
+          13  misc/sample.txt
+          14  misc/sample2.txt
+          13  misc/bdir/sample.txt
 ```
 
-#### Decompilation
-
-Locate the `embed.FS` structure in a decompilation tool:
-
-![](https://github.com/user-attachments/assets/ff9f39df-aba8-477e-a135-73dbc932261f)
-
-### 2. Extract the embedded files
+Extract them all, each to `./out/<address>`:
 
 ```bash
-go-embed-extractor -target ./binary -vaddr 0x00000001000EAA00 -output ./out
+go-embed-extractor -target ./binary
 ```
 
-Replace the `-vaddr` value with the address found in step 1; it differs for every build.
+Or extract a single one, directly to the output directory:
+
+```bash
+go-embed-extractor -target ./binary -vaddr 0x4b72c0 -output ./assets
+```
+
+No symbols are needed, so this also works for stripped binaries (`-ldflags "-s -w"`). Packed binaries (e.g. UPX) have to be unpacked first.
 
 | Flag | Description |
 | --- | --- |
 | `-target` | Path of the Go binary (required) |
-| `-vaddr` | Virtual address of the embedded file list, in hex (required) |
+| `-list` | List every `embed.FS` without extracting |
+| `-v` | Show the size and name of every file, when listing or extracting |
+| `-vaddr` | Extract only the `embed.FS` at this virtual address, in hex |
 | `-output` | Directory to save the extracted files to (default `out`) |
 
-To try it on sample binaries, run `make samples` in a clone of this repository. It builds stripped ELF, PE and Mach-O files in `tests/`, so their addresses have to be found with a decompilation tool.
+If nothing is found, look for the `embed.FS` structure in a decompiler and pass its address with `-vaddr`:
+
+![](https://github.com/user-attachments/assets/ff9f39df-aba8-477e-a135-73dbc932261f)
 
 ## References
 
 - [Extracting Go Embeds](https://web.archive.org/web/20230606135339/https://0x00sec.org/t/extracting-go-embeds/34885)
+- [Locating embed.FS with radare2](https://x.com/leonjza/status/1960794001449025797) by [@leonjza](https://x.com/leonjza)

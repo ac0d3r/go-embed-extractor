@@ -16,6 +16,11 @@ type EmbedFile struct {
 	Hash []byte `json:"hash,omitempty"`
 }
 
+// IsDir reports whether the entry is a directory.
+func (ef EmbedFile) IsDir() bool {
+	return strings.HasSuffix(ef.Name, "/")
+}
+
 // minExtractLimit is the lowest cap on the total size of extracted data.
 const minExtractLimit = 1 << 30 // 1 GiB
 
@@ -66,55 +71,44 @@ func extract(parser FileParser, fr *FileReader, vaddr, limit uint64) (ret []Embe
 		return nil, errors.New("invalid embed header")
 	}
 
-	filesOff, err := parser.ConvRelativeOffset(header[0])
+	addr := parser.ResolvePointer(vaddr, header[0])
+	filesOff, err := parser.ConvRelativeOffset(addr)
 	if err != nil {
 		return nil, err
 	}
 
 	// parse embed files
 	for i := header[1]; i > 0; i-- {
-		// parse file name
-		name, err := fr.ReadUint64(2, filesOff)
+		buf, err := fr.ReadBytes(entrySize, filesOff)
 		if err != nil {
 			return nil, err
 		}
-		offset, err := parser.ConvRelativeOffset(name[0])
+		e := parseEntry(parser, addr, buf)
+
+		offset, err := parser.ConvRelativeOffset(e.name)
 		if err != nil {
 			return nil, err
 		}
-		fname, err := readData(name[1], offset)
+		fname, err := readData(e.nameSize, offset)
 		if err != nil {
 			return nil, err
 		}
 
-		// parse file content
-		filesOff += 16
 		var fcontent []byte
-		content, err := fr.ReadUint64(2, filesOff)
-		if err != nil {
-			return nil, err
-		}
-		if content[0] != 0 {
-			offset, err = parser.ConvRelativeOffset(content[0])
+		if e.data != 0 {
+			offset, err = parser.ConvRelativeOffset(e.data)
 			if err != nil {
 				return nil, err
 			}
-			fcontent, err = readData(content[1], offset)
+			fcontent, err = readData(e.dataSize, offset)
 			if err != nil {
 				return nil, err
 			}
 		}
 
-		// parse file hash
-		filesOff += 16
-		hash, err := fr.ReadBytes(16, filesOff)
-		if err != nil {
-			return nil, err
-		}
-
-		// create embed file
-		ret = append(ret, EmbedFile{Name: string(fname), Data: fcontent, Hash: hash})
-		filesOff += 16
+		ret = append(ret, EmbedFile{Name: string(fname), Data: fcontent, Hash: e.hash})
+		addr += entrySize
+		filesOff += entrySize
 	}
 
 	return ret, nil
@@ -206,7 +200,7 @@ func Save(files []EmbedFile, output string) error {
 	for _, ef := range files {
 		name := filepath.Clean(filepath.FromSlash(ef.Name))
 
-		if strings.HasSuffix(ef.Name, "/") {
+		if ef.IsDir() {
 			if err := root.MkdirAll(name, 0755); err != nil {
 				return err
 			}

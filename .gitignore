@@ -25,5 +25,6 @@ go.work.sum
 .env
 
 tests/embedemo_*
+tests/samples/
 .DS_Store
 .vscode/

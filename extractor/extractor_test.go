@@ -5,9 +5,11 @@ import (
 	"debug/macho"
 	"encoding/binary"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -16,10 +18,15 @@ import (
 // buildSample compiles tests/embedemo.go for the given platform and returns its path.
 func buildSample(t *testing.T, goos, goarch string, args ...string) string {
 	t.Helper()
+	return buildPackage(t, "../tests", []string{"CGO_ENABLED=0", "GOOS=" + goos, "GOARCH=" + goarch}, args...)
+}
+
+func buildPackage(t *testing.T, pkg string, env []string, args ...string) string {
+	t.Helper()
 
 	out := filepath.Join(t.TempDir(), "sample")
-	cmd := exec.Command("go", append(append([]string{"build"}, args...), "-o", out, "../tests")...)
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS="+goos, "GOARCH="+goarch)
+	cmd := exec.Command("go", append(append([]string{"build"}, args...), "-o", out, pkg)...)
+	cmd.Env = append(os.Environ(), env...)
 	if msg, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build sample: %v\n%s", err, msg)
 	}
@@ -29,6 +36,11 @@ func buildSample(t *testing.T, goos, goarch string, args ...string) string {
 // embedAddr looks up the address of the embed.FS file list in the symbol table.
 func embedAddr(t *testing.T, path string) uint64 {
 	t.Helper()
+	return symbolAddr(t, path, "main.embedFiles.files")
+}
+
+func symbolAddr(t *testing.T, path, name string) uint64 {
+	t.Helper()
 
 	out, err := exec.Command("go", "tool", "nm", path).Output()
 	if err != nil {
@@ -36,7 +48,7 @@ func embedAddr(t *testing.T, path string) uint64 {
 	}
 	for _, line := range strings.Split(string(out), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) == 3 && fields[2] == "main.embedFiles.files" {
+		if len(fields) == 3 && fields[2] == name {
 			addr, err := strconv.ParseUint(fields[0], 16, 64)
 			if err != nil {
 				t.Fatal(err)
@@ -44,7 +56,7 @@ func embedAddr(t *testing.T, path string) uint64 {
 			return addr
 		}
 	}
-	t.Fatal("symbol main.embedFiles.files not found")
+	t.Fatalf("symbol %s not found", name)
 	return 0
 }
 
@@ -81,6 +93,7 @@ func TestExtractAndSave(t *testing.T) {
 	want := readTree(t, "../tests")
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			sample := buildSample(t, test.goos, test.goarch, test.args...)
 
 			filetype, err := GetFileType(sample)
@@ -110,6 +123,172 @@ func TestExtractAndSave(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestFind(t *testing.T) {
+	want := readTree(t, "../tests")
+	for _, target := range [][2]string{
+		{"linux", "amd64"}, {"linux", "arm64"}, {"windows", "amd64"}, {"darwin", "amd64"}, {"darwin", "arm64"},
+	} {
+		t.Run(target[0]+"-"+target[1], func(t *testing.T) {
+			t.Parallel()
+			sample := buildSample(t, target[0], target[1])
+			embeds, err := Find(sample)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(embeds) != 1 || embeds[0] != (Embed{embedAddr(t, sample), len(want)}) {
+				t.Errorf("Find = %+v", embeds)
+			}
+
+			stripped := buildSample(t, target[0], target[1], "-ldflags=-s -w")
+			embeds, err = Find(stripped)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(embeds) != 1 {
+				t.Fatalf("stripped: Find = %+v", embeds)
+			}
+			files, err := Extract(stripped, embeds[0].Addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkFiles(t, files, want)
+		})
+	}
+}
+
+func TestFindSimilarNames(t *testing.T) {
+	for _, goos := range []string{"linux", "windows", "darwin"} {
+		t.Run(goos, func(t *testing.T) {
+			t.Parallel()
+			sample := buildPackage(t, "../tests/names", []string{"CGO_ENABLED=0", "GOOS=" + goos, "GOARCH=amd64"})
+			embeds, err := Find(sample)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			got := make(map[Embed]bool)
+			for _, e := range embeds {
+				got[e] = true
+			}
+			want := map[Embed]bool{
+				{symbolAddr(t, sample, "main.Assets.files"), 1}: true,
+				{symbolAddr(t, sample, "main.assets.files"), 1}: true,
+				{symbolAddr(t, sample, "main.files.files"), 2}:  true,
+			}
+			if !maps.Equal(got, want) {
+				t.Errorf("Find = %+v, want %+v", embeds, want)
+			}
+		})
+	}
+}
+
+// TestFindCgo covers binaries linked by the system linker of the host.
+func TestFindCgo(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("not supported on this platform")
+	}
+	cc, err := exec.Command("go", "env", "CC").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := exec.LookPath(strings.TrimSpace(string(cc))); err != nil {
+		t.Skipf("no C compiler: %v", err)
+	}
+
+	for _, mode := range []string{"exe", "pie"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			sample := buildPackage(t, "../tests/cgo", []string{"CGO_ENABLED=1"}, "-buildmode="+mode, "-ldflags=-s -w")
+			embeds, err := Find(sample)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(embeds) != 1 {
+				t.Fatalf("Find = %+v", embeds)
+			}
+			files, err := Extract(sample, embeds[0].Addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkFiles(t, files, map[string][]byte{"data/x.txt": []byte("cgo\n")})
+		})
+	}
+}
+
+func checkFiles(t *testing.T, files []EmbedFile, want map[string][]byte) {
+	t.Helper()
+
+	got := make(map[string][]byte)
+	for _, f := range files {
+		if !f.IsDir() {
+			got[f.Name] = f.Data
+		}
+	}
+	if len(got) != len(want) {
+		t.Fatalf("extracted %d files, want %d", len(got), len(want))
+	}
+	for name, data := range want {
+		if !bytes.Equal(got[name], data) {
+			t.Errorf("%s: content mismatch", name)
+		}
+	}
+}
+
+// Some linkers leave relocated pointers as zero and keep the target only in the
+// relocation table.
+func TestELFRelocations(t *testing.T) {
+	sample := buildSample(t, "linux", "amd64", "-buildmode=pie")
+	parser, err := NewELFParser(sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parser.Close()
+	if len(parser.relative) == 0 {
+		t.Fatal("no relative relocations found")
+	}
+
+	data, err := os.ReadFile(sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for vaddr := range parser.relative {
+		if off, err := parser.ConvRelativeOffset(vaddr); err == nil {
+			clear(data[off : off+8])
+		}
+	}
+	if err := os.WriteFile(sample, data, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	embeds, err := Find(sample)
+	if err != nil || len(embeds) != 1 {
+		t.Fatalf("Find = %+v, %v", embeds, err)
+	}
+	files, err := Extract(sample, embeds[0].Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkFiles(t, files, readTree(t, "../tests"))
+}
+
+func TestMachOChainedFixups(t *testing.T) {
+	const base = 0x100000000
+	for _, c := range []struct {
+		chained   bool
+		raw, want uint64
+	}{
+		{false, base + 0x1234, base + 0x1234},
+		{true, 0x003000000014cb38, base + 0x14cb38}, // offset from the image base
+		{true, 0x003000010014cb38, base + 0x14cb38}, // address
+		{true, 0, 0},
+	} {
+		m := &MachOParser{base: base, chained: c.chained}
+		if got := m.ResolvePointer(0, c.raw); got != c.want {
+			t.Errorf("ResolvePointer(%#x) = %#x, want %#x", c.raw, got, c.want)
+		}
 	}
 }
 
@@ -170,6 +349,8 @@ func TestSaveDoesNotFollowEscapingSymlinks(t *testing.T) {
 type identityParser struct{}
 
 func (identityParser) ConvRelativeOffset(vaddr uint64) (uint64, error) { return vaddr, nil }
+func (identityParser) ResolvePointer(_, raw uint64) uint64             { return raw }
+func (identityParser) Sections() []Section                             { return nil }
 func (identityParser) Close() error                                    { return nil }
 
 func TestExtractLimitsSharedData(t *testing.T) {
