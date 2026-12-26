@@ -1,5 +1,5 @@
 build:
-	@CGO_ENABLED=0 go build -ldflags "-s -w" -trimpath -o bin/gee main.go
+	@CGO_ENABLED=0 go build -ldflags "-s -w" -trimpath -o bin/go-embed-extractor main.go
 
 test:
 	@cd tests/
